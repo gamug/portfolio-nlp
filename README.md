@@ -72,6 +72,94 @@ One `Dockerfile`, two targets (the header of the file has the commands):
   Dockerfile's `PYTHON_IMAGE` (pinned by digest; the build checks the minor version) and `UV_VERSION`.
   The `Docker` workflow builds both targets when one of those files changes.
 
+## Developer setup
+
+What a new partner needs to run the pipeline on their own machine, and how to check that it works.
+
+### 1. System requirements
+
+- **Python 3.12** (`.python-version`; `requires-python = ">=3.12,<3.13"`).
+- **uv**, the package manager. `uv.lock` is committed; install with `uv sync --frozen` to get exactly the locked versions.
+- **git**. The Dev Container also needs the GitHub CLI (`gh`), which the `dev` Docker target installs.
+- **Git access to the repo**, and **the two SQLite databases** (below). They are not in git; get them from the owner.
+- **Optional: an NVIDIA GPU with CUDA.** torch comes from the cu124 wheel index (`[tool.uv.sources]`). Without a GPU everything runs on CPU, only more slowly.
+- **Disk and network.** The four Hugging Face models are downloaded once by `python -m setup`, and the SOURCE database is large (about 2.3 GB at the time of writing), so check the free space first.
+
+### 2. The two databases
+
+| Store | Variable | Needed for | Notes |
+|---|---|---|---|
+| RESULTS (read/write) | `DATABASE_URL` | every run | Unset defaults to `<repo>/data/nlp.db`. |
+| SOURCE (read-only) | `SOURCE_DATABASE_URL` | the text steps: scope, cut, summary, companies, sentiment, category | Must have `articles.body_text` (the crawl DB, `urls.db`). Not needed for the snapshot and period steps or the serving endpoints. |
+
+A text step with `SOURCE_DATABASE_URL` unset or without `body_text` fails fast (`require_source_text`) instead of running on empty input.
+
+### 3. Environment variables
+
+Put them in a `.env` file at the repo root (git-ignored), created from the template: `cp .env.example .env`. Rules:
+
+- Plain `KEY=value`: no quotes, no `export`.
+- Relative paths resolve against the **current directory**, not the repo root. Write absolute paths. The template's paths (`/workspaces/thesis/...`) are for the Dev Container; on a native machine, change them to your own paths.
+- A variable already set in the shell wins over `.env`.
+- Never commit `.env` or a real key. `.env.example` holds placeholders only.
+
+| Variable | Required | Default | What it does |
+|---|---|---|---|
+| `DATABASE_URL` | recommended | `<repo>/data/nlp.db` | RESULTS store. |
+| `SOURCE_DATABASE_URL` | for the text steps | none | SOURCE store (`urls.db`). |
+| `LLM_API_KEY` | for the default summary step and the judge | empty | API key of the OpenAI-compatible endpoint. The summary step (step 2) calls DeepSeek by default. |
+| `LLM_MODEL` | no | `deepseek-chat` | Model name for the summary and the judge. |
+| `LLM_URL` | no | `https://api.deepseek.com` | Endpoint of the LLM. |
+| `SUMMARY_LLM_API_KEY`, `SUMMARY_LLM_MODEL`, `SUMMARY_LLM_URL` | no | fall back to the `LLM_*` values | Separate summariser. A new `SUMMARY_LLM_*` value starts a new summary revision. |
+| `HF_HOME` | no | the platform Hugging Face cache | Where `python -m setup` stores the models. |
+| `HF_TOKEN` | no | none | Read token lifts anonymous download limits. A write token is needed only by `scripts/publish_*.py`. |
+| `MLFLOW_TRACKING_URI` | no | `./mlruns` | Where eval runs are logged (`uv run mlflow ui` to browse). |
+| `BATCH_TIMEZONE` | no | `America/New_York` | Time zone of the 15:00 cut of the period summary. |
+| `PIPELINE_API_MAX_CALLS`, `PIPELINE_API_MAX_CONCURRENCY` | no | `5000`, `16` | Limits for the pipeline API. |
+
+The LLM variables are for the summary step and the evaluation only. The models of the pipeline itself are local and never call an LLM (see the intro).
+
+Dev Container only: `THESIS_HOST_DIR` is set in your **host** environment, not in `.env`, because the mount is resolved before the container exists (see "Setup" above).
+
+### 4. Set up
+
+**Option A: Dev Container (recommended).** Install Docker and the VS Code Dev Containers extension, then:
+
+1. Set `THESIS_HOST_DIR` in your host environment to the folder that holds `nlp.db` and `urls.db`.
+2. Create `.env` from `.env.example` **before** you open the container, and set the paths.
+3. Open the repo and run **Dev Containers: Reopen in Container**. `scripts/init.sh` runs once: it does `uv sync --frozen --group dev`, installs the pre-commit hooks and installs the Claude Code CLI.
+4. Run `uv run python -m setup` inside the container to download the models.
+
+If you change `.env` later, run **Dev Containers: Rebuild Container**.
+
+**Option B: native (Linux, macOS, or Windows with WSL2).**
+
+```bash
+git clone https://github.com/gamug/portfolio-nlp.git && cd portfolio-nlp
+uv sync --frozen --group dev
+cp .env.example .env                # then set absolute paths for DATABASE_URL and SOURCE_DATABASE_URL
+uv run pre-commit install --hook-type pre-commit --hook-type commit-msg --hook-type pre-push
+uv run python -m setup              # downloads the four models into HF_HOME
+```
+
+### 5. Check that it works
+
+```bash
+uv run pytest                                              # hermetic: no network, no GPU, no real databases
+uv run python -c "import torch; print(torch.cuda.is_available())"   # False is fine on CPU
+uv run cli/news_nlp_steps.py --step scope --status         # needs DATABASE_URL; prints the state of the step
+```
+
+If `pytest` passes, the code and its dependencies are fine. The last command shows whether the RESULTS database is reachable. A text step run without `SOURCE_DATABASE_URL` will stop with a clear error.
+
+### 6. Common problems
+
+- **The Dev Container does not see `.env`.** It must exist before the container is created. Create it, then rebuild.
+- **`SOURCE_DATABASE_URL` error on a text step.** Set it to the `urls.db` path, absolute.
+- **Model download is slow or rate-limited.** Set `HF_TOKEN` to a read token and run `python -m setup` again.
+- **`torch` reports no CUDA.** That is expected on a machine without an NVIDIA GPU. The pipeline still runs on CPU.
+- **A relative path points to the wrong file.** Relative paths resolve against the directory you run the command from. Use absolute paths.
+
 ## Run
 
 ```bash
